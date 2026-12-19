@@ -8,6 +8,28 @@ const state = { tab: "bill", cart: [], search: "", cat: "all", editItemId: null,
 const cfgNow = () => BUSINESS_TYPES[DB.data.settings.type];
 const busy = (f, on) => f.querySelectorAll("button").forEach(b => { b.disabled = on; });
 
+// ---------- password aur login ki hifazat ----------
+const PW_RULE = "Password kam az kam 8 harf ka ho, aur is mein harf aur number dono hon";
+const strongPw = p => p.length >= 8 && /[A-Za-z]/.test(p) && /\d/.test(p);
+
+// 5 galat password ke baad 60 second ka intezar (asli rok-tham Supabase ka server karta hai, yeh sirf dukaandaar ko bachane ke liye hai)
+function loginLocked() {
+  try {
+    const until = +localStorage.getItem("dukaan_lock_until") || 0;
+    return until > Date.now() ? Math.ceil((until - Date.now()) / 1000) : 0;
+  } catch (e) { return 0; }
+}
+function loginFailed() {
+  try {
+    const n = (+localStorage.getItem("dukaan_fails") || 0) + 1;
+    if (n >= 5) { localStorage.setItem("dukaan_lock_until", String(Date.now() + 60e3)); localStorage.setItem("dukaan_fails", "0"); }
+    else localStorage.setItem("dukaan_fails", String(n));
+  } catch (e) { /* ignore */ }
+}
+function loginOk() {
+  try { localStorage.removeItem("dukaan_fails"); localStorage.removeItem("dukaan_lock_until"); } catch (e) { /* ignore */ }
+}
+
 function toast(m) {
   const t = $("#toast");
   t.textContent = m;
@@ -68,9 +90,9 @@ function registerFormHTML() {
     <input name="shopName" placeholder="Dukaan ka naam *" required>
     <input name="address" placeholder="Address">
     <input name="phone" type="tel" inputmode="numeric" placeholder="Phone number * (yehi login hoga)" required autocomplete="username">
-    <input name="password" type="password" placeholder="Password * (kam az kam 6 harf)" required autocomplete="new-password">
+    <input name="password" type="password" placeholder="Password * (8+ harf, harf aur number dono)" required minlength="8" autocomplete="new-password">
     <label class="chk"><input type="checkbox" data-act="showPass"> Password dikhayen</label>
-    <button class="btn big">Account banayein (7 din free)</button>
+    <button class="btn big">Account banayein (${TRIAL_DAYS} din free)</button>
   </form>`;
 }
 
@@ -126,7 +148,7 @@ function updateSyncBadge() {
 
 async function startSession() {
   DB.setUser(Cloud.user.id);
-  DB.load();
+  await DB.load();
   Cloud.loadCache();
   state.cart = []; state.draft = null; state.tab = "bill";
   await Cloud.refreshShop();
@@ -481,7 +503,7 @@ function pageSettings() {
     <h4>Password badlein</h4>
     <form id="passForm">
       <input name="oldPw" type="password" placeholder="Purana password" required autocomplete="current-password">
-      <input name="newPw" type="password" placeholder="Naya password (kam az kam 6 harf)" required minlength="6" autocomplete="new-password">
+      <input name="newPw" type="password" placeholder="Naya password (8+ harf, harf aur number dono)" required minlength="8" autocomplete="new-password">
       <label class="chk"><input type="checkbox" data-act="showPass"> Password dikhayen</label>
       <button class="btn">Password badlein</button>
     </form>
@@ -612,6 +634,7 @@ const ACT = {
     if (!confirm("Logout karein? Aap ka data mehfooz rehta hai.")) return;
     try { await Cloud.sync(true); } catch (e) { /* offline */ }
     if (Cloud.pending() > 0 && navigator.onLine !== false && !confirm("Kuch bills abhi cloud par upload nahi hue. Phir bhi logout karein? (Data is phone mein mehfooz rahega)")) return;
+    await DB.flush();
     await Cloud.signOut();
     location.reload();
   }
@@ -621,15 +644,22 @@ const SUBMIT = {
   async loginForm(f) {
     const fd = new FormData(f), phone = Cloud.normPhone(fd.get("phone"));
     if (!Cloud.validPhone(phone)) return toast("Phone number sahi likhein");
+    const wait = loginLocked();
+    if (wait) return toast("Bohat zyada galat koshishein. " + wait + " second baad dobara try karein");
     busy(f, true);
     const r = await Cloud.signIn(phone, fd.get("password"));
-    if (r.error) { busy(f, false); return toast(Cloud.friendly(r.error)); }
+    if (r.error) {
+      busy(f, false);
+      if (/invalid login/i.test(r.error.message || "")) loginFailed();
+      return toast(Cloud.friendly(r.error));
+    }
+    loginOk();
     await startSession();
   },
   async registerForm(f) {
     const fd = new FormData(f), phone = Cloud.normPhone(fd.get("phone")), pw = String(fd.get("password") || "");
     if (!Cloud.validPhone(phone)) return toast("Phone number sahi likhein");
-    if (pw.length < 6) return toast("Password kam az kam 6 harf ka rakhein");
+    if (!strongPw(pw)) return toast(PW_RULE);
     busy(f, true);
     const r = await Cloud.signUp({
       phone, password: pw, shopName: String(fd.get("shopName")).trim(),
@@ -643,7 +673,7 @@ const SUBMIT = {
   },
   async passForm(f) {
     const fd = new FormData(f), oldPw = String(fd.get("oldPw") || ""), newPw = String(fd.get("newPw") || "");
-    if (newPw.length < 6) return toast("Naya password kam az kam 6 harf ka rakhein");
+    if (!strongPw(newPw)) return toast(PW_RULE);
     if (newPw === oldPw) return toast("Naya password purane se alag rakhein");
     busy(f, true);
     const r = await Cloud.changePassword(oldPw, newPw);
@@ -693,7 +723,7 @@ function bindEvents() {
       const b = DB.data.bills.find(x => x.id === t.dataset.st);
       if (b) { b.extra = b.extra || {}; b.extra.status = t.value; b.synced = false; DB.save(); toast("Status: " + t.value); }
     }
-    else if (t.id === "itemSearch") { state.search = t.value; renderItemGrid(); }
+    else if (t.id === "itemSearch") { state.search = t.value; clearTimeout(bindEvents.st); bindEvents.st = setTimeout(() => { if ($("#itemGrid")) renderItemGrid(); }, 120); }
     else if (t.id === "itemFilter") { state.itemFilter = t.value; renderItemList(); }
     else if (t.id === "billSearch") { state.billSearch = t.value; renderBillList(); }
   });

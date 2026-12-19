@@ -171,6 +171,7 @@ const Cloud = {
     try {
       const { data, error } = await sb.from("shops").select("*").eq("id", this.user.id).maybeSingle();
       if (error) throw error;
+      this.lastRefreshAt = Date.now();
       if (!data) { this.noShop = true; return true; }
       this.noShop = false;
       this.shopFull = data;
@@ -264,6 +265,9 @@ const Cloud = {
       if (!force && this.pending()) this.schedule(gap - (t0 - this.lastRun) + 200);
       return false;
     }
+    // Kuch bhejna nahi aur haal hi mein server se check ho chuka ho to server ko tang na karo.
+    // Chalti subscription: 5 minute mein ek baar (saath mein "last seen" bhi). Lock screen par: har 1 minute (renew jaldi pakadne ke liye).
+    if (!force && this.pending() === 0 && t0 - (this.lastRefreshAt || 0) < (this.access().ok ? 300e3 : 60e3)) return true;
     this.lastRun = t0;
     this.syncing = true;
     let ok = true;
