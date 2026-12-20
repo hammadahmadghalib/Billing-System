@@ -454,10 +454,12 @@ function pageSettings() {
       ${cfg.serviceCharge ? `<label class="fl">Service charge %<input name="servicePercent" type="number" step="any" min="0" value="${esc(s.servicePercent)}"></label>` : ""}
     </div>
     <div class="row">
-      <label class="fl">Paper size<select name="paper">
-        <option value="80" ${s.paper === "80" ? "selected" : ""}>Thermal 80mm</option>
+      <label class="fl">Paper size (printer ke hisaab se)<select name="paper">
+        <option value="80" ${s.paper === "80" || !s.paper ? "selected" : ""}>Thermal 80mm (88mm wala roll)</option>
         <option value="58" ${s.paper === "58" ? "selected" : ""}>Thermal 58mm</option>
-        <option value="A4" ${s.paper === "A4" ? "selected" : ""}>A4</option></select></label>
+        <option value="A5" ${s.paper === "A5" ? "selected" : ""}>A5 (aadha A4)</option>
+        <option value="A4" ${s.paper === "A4" ? "selected" : ""}>A4 (normal printer)</option></select></label>
+      <div class="muted" style="font-size:12px;margin:-4px 0 8px">Print dialog mein "Margins: None/Default" aur "Scale: 100%" rakhein. Thermal printer ho to wohi printer chunein.</div>
       <label class="fl">Currency<input name="currency" value="${esc(s.currency)}"></label>
     </div>
     <label class="fl">Bill ke neeche likha text<input name="footer" value="${esc(s.footer)}"></label>

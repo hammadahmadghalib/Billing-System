@@ -15,11 +15,19 @@ function extraPairs(b) {
   return out;
 }
 
+// Kagaz ke size: page = printer ko batata hai, body = receipt ki chorai
+const PAPERS = {
+  "58": { page: "58mm auto", sheet: "58mm", body: "50mm", font: "11px", margin: "2mm" },
+  "80": { page: "80mm auto", sheet: "80mm", body: "72mm", font: "12px", margin: "2mm" },
+  "A5": { page: "A5", sheet: "148mm", body: "130mm", font: "13px", margin: "8mm" },
+  "A4": { page: "A4", sheet: "210mm", body: "185mm", font: "14px", margin: "10mm" }
+};
+
 function receiptHTML(b) {
   const s = DB.data.settings;
-  const p = s.paper || "80";
-  const width = p === "58" ? "48mm" : p === "A4" ? "185mm" : "72mm";
-  const fs = p === "A4" ? "14px" : p === "58" ? "11px" : "12px";
+  const p = PAPERS[s.paper] ? s.paper : "80";
+  const P = PAPERS[p];
+  const width = P.body, fs = P.font;
   const m = n => money(n);
 
   const rows = b.lines.map(l => `
@@ -33,7 +41,8 @@ function receiptHTML(b) {
 
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><title>Bill ${b.no}</title>
 <style>
-@page{margin:2mm}
+@page{size:${P.page};margin:${P.margin}}
+html{width:${P.sheet}}
 *{box-sizing:border-box}
 body{font-family:Arial,Helvetica,sans-serif;font-size:${fs};width:${width};margin:0 auto;color:#000}
 .c{text-align:center}.r{text-align:right;white-space:nowrap}.s{font-size:0.85em;color:#333}

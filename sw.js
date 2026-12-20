@@ -1,6 +1,6 @@
 // Offline support + tez load: pehle cache se foran dikhata hai, aur peeche se naya version la kar cache tazah karta hai.
 // Sirf apni files cache hoti hain. Supabase ka data aur admin page kabhi cache nahi hote.
-const CACHE = "dukaan-bill-v3";
+const CACHE = "dukaan-bill-v4";
 const FILES = ["./", "index.html", "style.css", "manifest.json", "icon.svg",
   "supabase.js", "supabase-config.js", "config.js", "storage.js", "cloud.js", "print.js", "app.js"];
 
