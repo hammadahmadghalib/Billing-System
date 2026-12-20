@@ -51,16 +51,44 @@ create table if not exists public.bills (
 );
 create index if not exists bills_shop_created_idx on public.bills(shop_id, created_at desc);
 
+-- Admin ki taraf se control settings (sirf ek row)
+create table if not exists public.app_settings (
+  id                 integer primary key default 1 check (id = 1),
+  maintenance        boolean not null default false,   -- true = cloud upload band, app offline chalti rahegi
+  maintenance_msg    text    not null default '',
+  sync_seconds       integer not null default 60  check (sync_seconds between 30 and 600),
+  max_writes_per_min integer not null default 1200 check (max_writes_per_min between 60 and 100000)
+);
+-- Admin ka 2-step login (authenticator) band hai: sirf email + password.
+alter table public.app_settings add column if not exists require_admin_mfa boolean not null default false;
+alter table public.app_settings alter column require_admin_mfa set default false;
+insert into public.app_settings (id) values (1) on conflict do nothing;
+update public.app_settings set require_admin_mfa = false where id = 1;
+
+-- Admin ke har kaam ka record
+create table if not exists public.audit_log (
+  id       bigint generated always as identity primary key,
+  at       timestamptz not null default now(),
+  admin_id uuid,
+  action   text not null,
+  shop_id  uuid,
+  detail   jsonb
+);
+create index if not exists audit_log_at_idx on public.audit_log(at desc);
+
 -- ---------- Admin check ----------
+-- Admin wohi hai jo admins table mein ho AUR (agar require_admin_mfa on hai) authenticator code se login kar chuka ho (aal2).
 create or replace function public.is_admin()
 returns boolean
 language sql stable security definer
 set search_path = public
 as $$
-  select exists (select 1 from public.admins where user_id = auth.uid());
+  select exists (select 1 from public.admins where user_id = auth.uid())
+     and (not coalesce((select require_admin_mfa from public.app_settings where id = 1), true)
+          or coalesce(auth.jwt() ->> 'aal', 'aal1') = 'aal2');
 $$;
 
--- ---------- Naya dukaandaar register hote hi dukaan ban jaye (7 din trial) ----------
+-- ---------- Naya dukaandaar register hote hi dukaan ban jaye (2 din trial) ----------
 create or replace function public.handle_new_user()
 returns trigger
 language plpgsql security definer
@@ -76,8 +104,9 @@ begin
   end if;
   if t not in ('restaurant', 'mobile', 'pharmacy') then t := 'restaurant'; end if;
   insert into public.shops (id, shop_name, owner_phone, address, business_type, expires_at)
-  values (new.id, left(trim(m->>'shop_name'), 100), left(coalesce(m->>'owner_phone', ''), 30),
-          left(coalesce(m->>'address', ''), 200), t, now() + interval '7 days')
+  values (new.id, left(trim(m->>'shop_name'), 100),
+          left(regexp_replace(coalesce(m->>'owner_phone', ''), '[^0-9+]', '', 'g'), 15),
+          left(coalesce(m->>'address', ''), 200), t, now() + interval '2 days')
   on conflict (id) do nothing;
   return new;
 end;
@@ -104,9 +133,11 @@ grant update (shop_name, owner_phone, address, business_type, last_seen, profile
 grant select, insert, update, delete on public.bills to authenticated;
 grant select on public.payments to authenticated;
 
+-- Dukaan ki row sirf uska malik padh sakta hai. Admin ko dukaan ki profile (items, settings) nahi dikhti,
+-- woh sirf admin_list_shops() se naam, phone, expiry jaisi maloomat dekhta hai.
 drop policy if exists shops_read on public.shops;
 create policy shops_read on public.shops for select to authenticated
-  using (id = auth.uid() or public.is_admin());
+  using (id = auth.uid());
 
 drop policy if exists shops_update_own on public.shops;
 create policy shops_update_own on public.shops for update to authenticated
@@ -158,6 +189,9 @@ begin
   if v is null then raise exception 'dukaan nahi mili'; end if;
   insert into public.payments (shop_id, amount, days, note)
   values (p_shop, greatest(coalesce(p_amount, 0), 0), p_days, left(coalesce(p_note, ''), 200));
+  insert into public.audit_log (admin_id, action, shop_id, detail)
+  values (auth.uid(), 'renew', p_shop,
+          jsonb_build_object('days', p_days, 'amount', greatest(coalesce(p_amount, 0), 0), 'new_expiry', v));
   return v;
 end;
 $$;
@@ -172,6 +206,44 @@ begin
   if not public.is_admin() then raise exception 'sirf admin'; end if;
   if p_status not in ('active', 'blocked') then raise exception 'status galat hai'; end if;
   update public.shops set status = p_status where id = p_shop;
+  if not found then raise exception 'dukaan nahi mili'; end if;
+  insert into public.audit_log (admin_id, action, shop_id, detail)
+  values (auth.uid(), case when p_status = 'blocked' then 'block' else 'unblock' end, p_shop, '{}'::jsonb);
+end;
+$$;
+
+-- Admin ke liye dukaanon ki list (profile/items ke baghair)
+create or replace function public.admin_list_shops()
+returns table (id uuid, shop_name text, owner_phone text, address text, business_type text,
+               status text, created_at timestamptz, expires_at timestamptz, last_seen timestamptz)
+language plpgsql stable security definer
+set search_path = public
+as $$
+begin
+  if not public.is_admin() then raise exception 'sirf admin'; end if;
+  return query
+    select s.id, s.shop_name, s.owner_phone, s.address, s.business_type,
+           s.status, s.created_at, s.expires_at, s.last_seen
+    from public.shops s
+    order by s.created_at desc
+    limit 5000;
+end;
+$$;
+
+-- Admin ke aakhri 200 kaam
+create or replace function public.admin_audit()
+returns table (at timestamptz, action text, shop_name text, detail jsonb)
+language plpgsql stable security definer
+set search_path = public
+as $$
+begin
+  if not public.is_admin() then raise exception 'sirf admin'; end if;
+  return query
+    select a.at, a.action, s.shop_name, a.detail
+    from public.audit_log a
+    left join public.shops s on s.id = a.shop_id
+    order by a.at desc
+    limit 200;
 end;
 $$;
 
@@ -194,22 +266,14 @@ $$;
 -- TRAFFIC CONTROL (server ka load sambhalna)
 -- =====================================================================
 
--- Admin ki taraf se control settings (sirf ek row)
-create table if not exists public.app_settings (
-  id                 integer primary key default 1 check (id = 1),
-  maintenance        boolean not null default false,   -- true = cloud upload band, app offline chalti rahegi
-  maintenance_msg    text    not null default '',
-  sync_seconds       integer not null default 60  check (sync_seconds between 30 and 600),
-  max_writes_per_min integer not null default 1200 check (max_writes_per_min between 60 and 100000)
-);
-insert into public.app_settings (id) values (1) on conflict do nothing;
-
--- Har dukaan ke liye 1 minute ka write counter
+-- Har dukaan ke liye 1 minute ka write counter (bills aur profile alag)
 create table if not exists public.shop_rate (
   shop_id      uuid primary key references public.shops(id) on delete cascade,
   window_start timestamptz not null default now(),
   n            integer not null default 0
 );
+alter table public.shop_rate add column if not exists p_window timestamptz not null default now();
+alter table public.shop_rate add column if not exists p_n integer not null default 0;
 
 -- Bills ke liye upload ka waqt (admin ke traffic numbers ke liye)
 alter table public.bills add column if not exists uploaded_at timestamptz not null default now();
@@ -217,7 +281,8 @@ create index if not exists bills_uploaded_idx on public.bills(uploaded_at);
 
 alter table public.app_settings enable row level security;
 alter table public.shop_rate    enable row level security;
-revoke all on public.app_settings, public.shop_rate from anon, authenticated;
+alter table public.audit_log    enable row level security;
+revoke all on public.app_settings, public.shop_rate, public.audit_log from anon, authenticated;
 
 -- Profile (settings/items/udhaar) ka size 3MB se zyada na ho
 do $$
@@ -235,8 +300,10 @@ language plpgsql security definer
 set search_path = public
 as $$
 declare
-  s public.app_settings;
-  v integer;
+  s  public.app_settings;
+  v  integer;
+  st text;
+  ex timestamptz;
 begin
   select * into s from public.app_settings where id = 1;
   if s.maintenance then
@@ -244,6 +311,15 @@ begin
   end if;
   if octet_length(new.data::text) > 200000 then
     raise exception 'bill bohat bara hai';
+  end if;
+  -- Subscription khatam hone ke 5 din baad naye bills cloud par nahi jate
+  -- (offline bills ko upload karne ke liye 5 din ki mohlat)
+  select sh.status, sh.expires_at into st, ex from public.shops sh where sh.id = new.shop_id;
+  if st is distinct from 'active' then
+    raise exception 'account band hai';
+  end if;
+  if ex + interval '5 days' <= now() then
+    raise exception 'subscription khatam: renew karwayein';
   end if;
   insert into public.shop_rate (shop_id, window_start, n) values (new.shop_id, now(), 1)
   on conflict (shop_id) do update set
@@ -271,7 +347,30 @@ as $$
 $$;
 grant execute on function public.is_maintenance() to authenticated;
 
--- Dukaan ki profile update par maintenance guard (admin ke functions par lagu nahi,
+-- Profile updates: 1 minute mein 20 se zyada nahi
+create or replace function public.bump_profile_rate(p_shop uuid)
+returns void
+language plpgsql security definer
+set search_path = public
+as $$
+declare
+  v integer;
+begin
+  -- Koi dusre ki dukaan ka counter nahi chheD sakta
+  if p_shop is distinct from auth.uid() then raise exception 'ijazat nahi'; end if;
+  insert into public.shop_rate (shop_id, p_window, p_n) values (p_shop, now(), 1)
+  on conflict (shop_id) do update set
+    p_n      = case when shop_rate.p_window < now() - interval '1 minute' then 1 else shop_rate.p_n + 1 end,
+    p_window = case when shop_rate.p_window < now() - interval '1 minute' then now() else shop_rate.p_window end
+  returning p_n into v;
+  if v > 20 then
+    raise exception 'rate limit: profile bohat jaldi jaldi update ho rahi hai';
+  end if;
+end;
+$$;
+grant execute on function public.bump_profile_rate(uuid) to authenticated;
+
+-- Dukaan ki profile update par guard (admin ke functions par lagu nahi,
 -- kyunke woh security definer hain aur current_user unka owner hota hai)
 create or replace function public.shops_guard()
 returns trigger
@@ -279,8 +378,13 @@ language plpgsql
 set search_path = public
 as $$
 begin
-  if current_user = 'authenticated' and public.is_maintenance() then
-    raise exception 'maintenance: server par kaam chal raha hai';
+  if current_user = 'authenticated' then
+    if public.is_maintenance() then
+      raise exception 'maintenance: server par kaam chal raha hai';
+    end if;
+    if new.profile is distinct from old.profile then
+      perform public.bump_profile_rate(new.id);
+    end if;
   end if;
   return new;
 end;
@@ -329,6 +433,9 @@ begin
      set maintenance = coalesce(p_maintenance, false), maintenance_msg = left(coalesce(p_msg, ''), 300),
          sync_seconds = p_sync, max_writes_per_min = p_max
    where id = 1;
+  insert into public.audit_log (admin_id, action, detail)
+  values (auth.uid(), 'settings',
+          jsonb_build_object('maintenance', coalesce(p_maintenance, false), 'sync_seconds', p_sync, 'max_writes', p_max));
 end;
 $$;
 
@@ -364,13 +471,20 @@ $$;
 
 revoke execute on function
   public.get_app_settings(), public.admin_get_settings(),
-  public.admin_set_settings(boolean, text, integer, integer), public.admin_traffic_stats()
+  public.admin_set_settings(boolean, text, integer, integer), public.admin_traffic_stats(),
+  public.admin_list_shops(), public.admin_audit(),
+  public.is_maintenance(), public.bump_profile_rate(uuid)
   from public, anon, authenticated;
 grant execute on function public.get_app_settings() to anon, authenticated;
 grant execute on function
   public.admin_get_settings(), public.admin_set_settings(boolean, text, integer, integer),
-  public.admin_traffic_stats()
+  public.admin_traffic_stats(), public.admin_list_shops(), public.admin_audit(),
+  public.is_maintenance(), public.bump_profile_rate(uuid)
   to authenticated;
+
+-- Trigger functions ko koi seedha API se nahi bula sakta
+revoke execute on function public.handle_new_user(), public.bills_guard(), public.shops_guard()
+  from public, anon, authenticated;
 
 -- Function ki ijazat: sirf login user, anonymous nahi
 revoke execute on function
@@ -387,6 +501,9 @@ grant execute on function
 insert into public.admins (user_id)
 select id from auth.users where lower(email) = lower('hammad463905@gmail.com')
 on conflict do nothing;
+
+-- Supabase API ko naye functions ke baare mein batana (schema cache refresh)
+notify pgrst, 'reload schema';
 
 -- Result mein admin_count = 1 aana chahiye. 0 aaye to pehle Authentication > Users mein user banayen, phir dobara Run karein.
 select count(*) as admin_count from public.admins;

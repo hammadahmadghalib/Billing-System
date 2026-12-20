@@ -297,13 +297,8 @@ async function logout() { S.loggedIn = false; clearTimeout(idleT); await sb.auth
 
 
 // ---------------- 2-step login (authenticator app) ----------------
-async function afterLogin() {
-  const { data, error } = await sb.auth.mfa.getAuthenticatorAssuranceLevel();
-  if (error) return showLogin("Login check nahi ho saka: " + error.message);
-  if (data.currentLevel === "aal2") return enter();
-  if (data.nextLevel === "aal2") return showMfaCode();
-  return showMfaEnroll();
-}
+// 2-step (authenticator) band hai: sirf email + password. Dubara chalane ke liye SQL mein require_admin_mfa = true aur yahan purana flow wapis lagana hoga.
+async function afterLogin() { return enter(); }
 
 function mfaShell(inner, msg) {
   $("#root").innerHTML = `<form class="login" id="mfaForm">${inner}
